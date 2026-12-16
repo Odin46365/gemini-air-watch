@@ -2,13 +2,18 @@ package com.geminiair.watch
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -24,6 +29,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +48,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.wear.compose.foundation.lazy.AutoCenteringParams
+import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
@@ -86,6 +94,21 @@ private val sharedHttpClient = OkHttpClient.Builder()
     .build()
 
 class MainActivity : ComponentActivity() {
+    // Wird von der Oberfläche gesetzt: Taste drücken = Vorlesen stoppen oder neue Frage
+    var onStemButton: (() -> Unit)? = null
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val isStem = keyCode == KeyEvent.KEYCODE_STEM_1 ||
+            keyCode == KeyEvent.KEYCODE_STEM_2 ||
+            keyCode == KeyEvent.KEYCODE_STEM_3
+        val handler = onStemButton
+        if (isStem && handler != null) {
+            if (event?.repeatCount == 0) handler()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -157,8 +180,20 @@ fun GeminiAirScreen() {
 
     fun speakText(text: String) {
         if (!ttsReady || text.isBlank()) return
-        val cleanText = text.replace("*", "").replace("#", "").trim()
+        val cleanText = cleanForSpeech(text)
+        if (cleanText.isBlank()) return
+        tts.setSpeechRate(1.05f)
+        tts.setPitch(0.98f)
         tts.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, "gemini_${System.currentTimeMillis()}")
+    }
+
+    fun vibrateDone() {
+        try {
+            @Suppress("DEPRECATION")
+            val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            vibrator?.vibrate(VibrationEffect.createOneShot(70, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (_: Exception) {
+        }
     }
 
     val speechLauncher = rememberLauncherForActivityResult(
@@ -197,6 +232,7 @@ fun GeminiAirScreen() {
 
                     isLoading = false
                     statusBanner = null
+                    vibrateDone()
                     listState.animateScrollToItem(0)
 
                     if (autoSpeak) {
@@ -223,6 +259,38 @@ fun GeminiAirScreen() {
         }
     }
 
+    val activity = context as? MainActivity
+    SideEffect {
+        activity?.onStemButton = {
+            if (isSpeaking) {
+                stopSpeaking()
+            } else if (!isLoading) {
+                startVoiceInput()
+            }
+        }
+    }
+    DisposableEffect(activity) {
+        onDispose { activity?.onStemButton = null }
+    }
+
+    // Bildschirm anlassen, solange die App denkt oder vorliest
+    val keepScreenOn = isLoading || isSpeaking
+    DisposableEffect(keepScreenOn) {
+        val window = (context as? Activity)?.window
+        if (keepScreenOn) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+
+    // Beim Start direkt zuhören
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(400)
+        if (BuildConfig.APPS_SCRIPT_URL.isNotBlank()) {
+            startVoiceInput()
+        }
+    }
+
     Scaffold(
         timeText = { TimeText() },
         vignette = { Vignette(vignettePosition = VignettePosition.TopAndBottom) },
@@ -231,6 +299,7 @@ fun GeminiAirScreen() {
         ScalingLazyColumn(
             modifier = Modifier.fillMaxSize(),
             state = listState,
+            rotaryScrollableBehavior = RotaryScrollableDefaults.behavior(listState),
             contentPadding = PaddingValues(
                 top = 28.dp,
                 bottom = 36.dp,
@@ -316,7 +385,7 @@ fun GeminiAirScreen() {
             if (history.isEmpty() && !isLoading) {
                 item {
                     Text(
-                        text = "Tippe auf den Button.\nAntworten werden automatisch in Google Docs gespeichert.",
+                        text = "Tippe auf den Button oder drücke die Taste.\nAntworten werden automatisch in Google Docs gespeichert.",
                         style = MaterialTheme.typography.caption2,
                         textAlign = TextAlign.Center,
                         color = Color.LightGray
@@ -424,4 +493,16 @@ suspend fun sendToAppsScript(
     } catch (e: Exception) {
         "Netzwerkfehler: ${e.localizedMessage ?: "Keine Verbindung"}"
     }
+}
+
+/** Bereitet Antworttext fürs Vorlesen auf: ohne Markdown, Links, Emojis und Klammerzusätze. */
+fun cleanForSpeech(raw: String): String {
+    var t = raw
+    t = Regex("https?://\\S+").replace(t, "")
+    t = Regex("\\([^)]*\\)").replace(t, "")
+    t = Regex("[\\x{1F000}-\\x{1FAFF}\\x{2600}-\\x{27BF}\\x{FE0F}\\x{200D}]").replace(t, "")
+    t = Regex("(?m)^\\s*[-•]\\s+").replace(t, "")
+    t = Regex("[*#_`~>|]").replace(t, "")
+    t = Regex("\\s+").replace(t, " ")
+    return t.trim()
 }
